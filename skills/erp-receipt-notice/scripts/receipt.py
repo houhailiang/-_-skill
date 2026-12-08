@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
@@ -43,6 +43,18 @@ class Unmatched(ValueError):
 
 def now():
     return datetime.now(ZONE)
+
+
+def folder_receipt_date(relative_path):
+    if len(relative_path.parts) == 1:
+        return None
+    folder = relative_path.parts[0]
+    if len(relative_path.parts) != 2 or not re.fullmatch(r'[0-9]{8}', folder):
+        raise ValueError('收款日期文件夹应使用 YYYYMMDD 格式')
+    try:
+        return date.fromisoformat(folder)
+    except ValueError:
+        raise ValueError('收款日期文件夹包含无效日期') from None
 
 
 def norm(value):
@@ -156,6 +168,14 @@ class Erp:
             raise ApiError('上传响应未返回 ERP 已接受的附件文件名')
         return stored
 
+    def notice_details(self, bill_id):
+        lookup = dict(BillPage=PAGE, id=bill_id)
+        detail = self.request('POST', '/api/comm/bill-operations',
+                              params=dict(action='View', other_para='', **lookup), data=lookup)
+        if not isinstance(detail, list) or len(detail) != 2 or not all(isinstance(part, dict) for part in detail):
+            raise ApiError('收款通知详情响应格式变化')
+        return detail
+
     def find_notice(self, state):
         peno = state['notice_no']
         data = self.request(
@@ -169,12 +189,7 @@ class Erp:
         if len(matching) != 1:
             return None
         bill_id = str(matching[0]['BillID'])
-        lookup = dict(BillPage=PAGE, id=bill_id)
-        detail = self.request('POST', '/api/comm/bill-operations',
-                              params=dict(action='View', other_para='', **lookup), data=lookup)
-        if not isinstance(detail, list) or len(detail) != 2 or not all(isinstance(part, dict) for part in detail):
-            raise ApiError('收款通知详情响应格式变化')
-        header, rows = detail
+        header, rows = self.notice_details(bill_id)
         sources = {str(line.get('ChuHuoDanNO') or '') for line in rows.get('rows') or []}
         try:
             valid = (
@@ -223,14 +238,14 @@ def match(receivables, number, customer, amount):
     return candidates[0]
 
 
-def prepare(draft, row, paid, bank):
+def prepare(draft, row, paid, bank, receipt_timestamp):
     data, lines = draft
     if not lines or not isinstance(lines, list):
         raise Unmatched('应收款没有可用于生成通知单的明细')
-    peno = str(data.get('PENO') or '')
-    timestamp = now()
-    if not re.fullmatch(r'XSTZ-' + timestamp.strftime('%y%m%d') + r'-[0-9]+', peno):
-        raise ApiError('ERP 未返回当天有效的通知单号')
+    peno = re.fullmatch(r'XSTZ-([0-9]{6})-[0-9]+', str(data.get('PENO') or ''))
+    valid_draft_dates = {now().strftime('%y%m%d'), receipt_timestamp.strftime('%y%m%d')}
+    if not peno or peno[1] not in valid_draft_dates:
+        raise ApiError('ERP 未返回有效的通知单号')
     if (data.get('CurrencyID') != 'RMB' or money(data.get('ExchangeRate')) != 1 or
         str(data.get('BillID')) != '0' or str(data.get('Types')) != '1' or
         str(data.get('ChuHuoDan')) != str(row['BillID']) or str(data.get('VendorID')) != str(row['VendorID'])):
@@ -245,7 +260,7 @@ def prepare(draft, row, paid, bank):
     top = {field: data.get(field, '') for field in TOP_FIELDS}
     top.update(KaiDan='', HistoryID='', PayAmount_YuShou='0', isSameCurrencyID='1',
                isFiles='', Types1='1', Balance='', ExchangeRate='1.0000',
-               PEDate=timestamp.strftime('%Y-%m-%d %H:%M:%S'), PayAmount=f'{total:.2f}',
+               PEDate=receipt_timestamp.strftime('%Y-%m-%d %H:%M:%S'), PayAmount=f'{total:.2f}',
                BankID=bank['BillID'], BankID_text=f"{bank['BankName']}【{bank['AccountName']}】")
     return top, [dict(line, LAY_TABLE_INDEX=i) for i, line in enumerate(lines)]
 
@@ -253,6 +268,17 @@ def prepare(draft, row, paid, bank):
 def fingerprint(path):
     with path.open('rb') as file:
         return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def receipt_images(folder):
+    base = folder.resolve()
+    entries = list(folder.iterdir())
+    directories = [path for path in entries
+                   if path.is_dir() and not path.is_symlink() and path.resolve() == base / path.name]
+    for directory in directories:
+        entries.extend(directory.iterdir())
+    return sorted(path for path in entries
+                  if not path.is_symlink() and path.is_file() and path.suffix.lower() in EXTENSIONS)
 
 
 class Inbox:
@@ -265,9 +291,8 @@ class Inbox:
         for folder in (self.inbox, self.done, self.unknown, self.logs, self.pending):
             folder.mkdir(parents=True, exist_ok=True)
 
-    def images(self):
-        return sorted(path for path in self.inbox.iterdir()
-                      if not path.is_symlink() and path.is_file() and path.suffix.lower() in EXTENSIONS)
+    def key(self, path):
+        return path.relative_to(self.inbox).as_posix()
 
     def cleanup(self):
         cutoff = (now().date() - timedelta(days=2)).isoformat()
@@ -278,7 +303,7 @@ class Inbox:
 
     def log(self, committed, result, path, **details):
         timestamp = now()
-        row = dict(time=timestamp.isoformat(timespec='seconds'), file=path.name, result=result, **details)
+        row = dict(time=timestamp.isoformat(timespec='seconds'), file=self.key(path), result=result, **details)
         if committed:
             log_path = self.logs / f'收款通知-{timestamp.date()}.jsonl'
             with log_path.open('a', encoding='utf-8') as out:
@@ -286,9 +311,13 @@ class Inbox:
         print(encoded(row), flush=True)
 
     def archive(self, path, folder, digest):
-        target = folder / path.name
+        relative = path.relative_to(self.inbox)
+        target = folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent.resolve() != folder.resolve() / relative.parent:
+            raise RuntimeError('归档目录被重定向，请检查文件夹位置')
         if target.exists():
-            target = folder / f'{path.stem}-{digest[:12]}{path.suffix}'
+            target = target.with_name(f'{path.stem}-{digest[:12]}{path.suffix}')
             if target.exists():
                 raise RuntimeError('归档名称冲突，请核对已有文件')
         path.rename(target)
@@ -347,22 +376,33 @@ class AttachmentLinks(HTMLParser):
 
 
 def confirm_archive(api, inbox, path, digest, state):
+    expected_date = state.get('receipt_date')
+    if expected_date:
+        header, _ = api.notice_details(state['bill_id'])
+        actual_date = re.split(r'[T ]', str(header.get('PEDate') or ''), maxsplit=1)[0]
+        if str(header.get('BillID')) != state['bill_id'] or header.get('PENO') != state['notice_no']:
+            raise ApiError('已保存通知单的编号无法核对')
+        if actual_date != expected_date:
+            raise ApiError(f'ERP 收款日期与计划日期 {expected_date} 不一致，原图待核对')
     attachments = api.attachments(state['notice_no'], state['bill_id'])
     links = AttachmentLinks(state['stored'])
     links.feed(attachments)
     if not links.found:
         raise ApiError('通知单已返回 ID，但附件列表尚未核对成功')
     inbox.log(True, '已新增', path, shipment=state['shipment'], notice_no=state['notice_no'],
-              bill_id=state['bill_id'], warning=state['warning'])
+              bill_id=state['bill_id'], warning=state['warning'], receipt_date=expected_date)
     inbox.archive(path, inbox.done, digest)
     (inbox.pending / (digest + '.json')).unlink()
 
 
-def process(api, inbox, path, item, banks, committed, archived, reserved):
+def process(api, inbox, path, item, banks, committed, archived, reserved, folder_date):
     digest = fingerprint(path)
     pending = inbox.pending / (digest + '.json')
     if pending.exists():
         state = json.loads(pending.read_text(encoding='utf-8'))
+        if state.get('source_file', path.name) != inbox.key(path):
+            inbox.log(committed, '待核对', path, reason='这张图已有其他目录的提交记录，请核对原处理位置', **state)
+            return
         if committed and state.get('stage') == 'save_pending' and {'bank_id', 'vendor_id', 'amount'} <= state.keys():
             recovered = api.find_notice(state)
             if recovered is not None:
@@ -399,7 +439,11 @@ def process(api, inbox, path, item, banks, committed, archived, reserved):
             return
         if money(row.get('YuShouAmount')) != 0:
             raise Unmatched('应收款有预收余额，需人工核对')
-        top, lines = prepare(api.draft(row['BillID']), row, amount, banks[method])
+        draft = api.draft(row['BillID'])
+        receipt_timestamp = now()
+        if folder_date is not None:
+            receipt_timestamp = datetime.combine(folder_date, receipt_timestamp.timetz())
+        top, lines = prepare(draft, row, amount, banks[method], receipt_timestamp)
     except Unmatched as exc:
         inbox.log(committed, '未识别', path, reason=str(exc))
         if committed:
@@ -407,13 +451,16 @@ def process(api, inbox, path, item, banks, committed, archived, reserved):
         return
 
     shipment = row['PENO']
+    receipt_date = receipt_timestamp.date().isoformat()
     if not committed:
-        inbox.log(False, '匹配成功', path, shipment=shipment, amount=top['PayAmount'], platform=method)
+        inbox.log(False, '匹配成功', path, shipment=shipment, amount=top['PayAmount'],
+                  platform=method, receipt_date=receipt_date)
         return
     peno = top['PENO']
     if '未查询到相关附件' not in api.attachments(peno, 0):
         raise ApiError('ERP 草稿单号已有附件，需先核对避免混入其他凭证')
-    state = dict(stage='upload_pending', shipment=shipment, notice_no=peno)
+    state = dict(stage='upload_pending', shipment=shipment, notice_no=peno,
+                 source_file=inbox.key(path), receipt_date=receipt_date)
     inbox.checkpoint(digest, state)
     reserved.add(shipment)
     stored = api.upload(path, peno)
@@ -459,7 +506,7 @@ def main():
     with (inbox.pending / 'run.lock').open('a+b') as lock:
         lock_inbox(lock)
         inbox.cleanup()
-        images = inbox.images()
+        images = receipt_images(inbox.inbox)
         if args.mode == 'scan' or not images:
             print(encoded([str(path.resolve()) for path in images]))
             return 0
@@ -467,19 +514,29 @@ def main():
             parser.error('preview 和 submit 需要 --manifest')
         manifest = json.loads(args.manifest.read_text(encoding='utf-8-sig'), parse_float=str)
         if not isinstance(manifest, dict) or any(not isinstance(item, dict) for item in manifest.values()):
-            parser.error('识别结果需要以原文件名为键的 JSON 对象')
+            parser.error('识别结果需要以相对未收款目录的路径为键的 JSON 对象')
         committed = args.mode == 'submit'
-        api = Erp(from_clipboard() if args.clipboard else from_chrome())
-        banks = api.banks()
-        archived = {fingerprint(path) for path in inbox.done.iterdir()
-                    if not path.is_symlink() and path.is_file() and path.suffix.lower() in EXTENSIONS}
+        candidates = []
+        for path in images:
+            key = inbox.key(path)
+            if key not in manifest:
+                continue
+            try:
+                folder_date = folder_receipt_date(path.relative_to(inbox.inbox))
+            except ValueError as exc:
+                inbox.log(committed, '待核对', path, reason=str(exc))
+                continue
+            candidates.append((path, manifest[key], folder_date))
+        if not candidates:
+            return 0
+        archived = {fingerprint(path) for path in receipt_images(inbox.done)}
         reserved = inbox.reserved_shipments()
+        api = Erp(from_clipboard() if args.clipboard else from_chrome())
         try:
-            for path in images:
-                if path.name not in manifest:
-                    continue
+            banks = api.banks()
+            for path, item, folder_date in candidates:
                 try:
-                    process(api, inbox, path, manifest[path.name], banks, committed, archived, reserved)
+                    process(api, inbox, path, item, banks, committed, archived, reserved, folder_date)
                 except ApiError as exc:
                     inbox.log(committed, '待核对', path, reason=str(exc))
                     return 2

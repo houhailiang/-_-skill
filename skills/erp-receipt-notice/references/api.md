@@ -11,4 +11,4 @@
 | 保存通知单 | `POST /api/renshi/xsshoukuantz/operations?action=Save&BillID=0`，表单 `TopData[...]`、JSON `DetailData`、`DetailData2`、`BillData[images]` | 保存字段经离线抓包核对，首笔真实提交通过已保存通知单详情回查确认 |
 | 回查附件 | `POST /api/comm/attachments?action=init_Bill_Files`，用通知单 ID 和单号 | 首笔真实提交已使用保存后的通知单 ID 回查到服务器文件名 |
 
-上传器把服务器返回的文件名加 `$` 传给 `BillData[images]`，并记录草稿的 `PENO` 至 `TopData[_DraftFilePENOs]`。保存响应提供正数 `BillID` 时直接回查附件。遇到业务提示或中断时，先按申请单号只读查找已保存的通知单，再核对明细来源、金额、账户和客户，取得同一张通知单 ID 后回查附件。两条路径都以附件存在为归档条件，无法确认时保留原图和恢复记录。
+上传器把服务器返回的文件名加 `$` 传给 `BillData[images]`，并记录草稿的 `PENO` 至 `TopData[_DraftFilePENOs]`。保存响应提供正数 `BillID` 时直接回查附件。遇到业务提示或中断时，先按申请单号只读查找已保存的通知单，再核对明细来源、金额、账户和客户，取得同一张通知单 ID 后回查附件。收款日期写入 `TopData[PEDate]`。根目录使用北京时间提交当天，有效的直属 YYYYMMDD 目录提供日历日期，时分秒沿用填写时的北京时间。归档前回查通知单详情的 `PEDate` 和实际附件，两者核对成功后移走原图。无法确认时保留原图和恢复记录。
