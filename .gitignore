@@ -1,0 +1,8 @@
+/未收款/
+/已收款/
+/未识别/
+/日志/
+/.erp-receipts/
+.venv/
+__pycache__/
+*.har

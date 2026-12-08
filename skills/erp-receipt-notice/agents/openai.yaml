@@ -1,0 +1,4 @@
+interface:
+  display_name: "收款通知上传"
+  short_description: "识别微信或支付宝收款凭证，通过 ERP 接口批量建单并归档原图"
+  default_prompt: "用 $erp-receipt-notice 处理未收款目录里的凭证图片，并告诉我新增了哪些通知单。"
