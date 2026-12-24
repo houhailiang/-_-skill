@@ -1,6 +1,8 @@
 # 成凯电子 Alpha ERP 收款接口
 
-适用站点 `https://chengkai.alperp.cn`。鉴权样本来自登录后的 `POST /api/browser/login?action=CheckPageIdentity`。直接 HTTPS 调用验证使用 `Cookie` 中的 `erp_token`、`X-Alpha-Page-Identity`、`X-Requested-With` 和站内 `Referer`。脚本不跟随重定向。服务器提示重新认证时，让用户在专用 Chrome 走正常登录流程并重新发起。
+适用站点 `https://chengkai.alperp.cn`。鉴权样本来自登录后的 `POST /api/browser/login?action=CheckPageIdentity`。直接 HTTPS 调用验证使用 `Cookie` 中的 `erp_token`、`X-Alpha-Page-Identity`、`X-Requested-With` 和站内 `Referer`。脚本不跟随重定向。运行时先以 CheckPageIdentity 校验缓存。无有效缓存时使用本机配置请求 `POST /api/browser/login?action=Login`，在线续登分支带服务端返回的 PendingLoginProof 请求 Logined。从登录成功后的首页获取页面身份并再次校验后保存。需要短信或设备验证、密码未配置或失败时使用专用 Chrome。Windows 可用原有 `--clipboard` 主动导入同一站点的 CheckPageIdentity 请求（Copy as fetch (Node.js)），仅在本机解析。网络中断或写入结果不确定时不重放上传和保存。
+
+Windows 的账号和会话按当前用户用 DPAPI 加密，放在 `%LOCALAPPDATA%\Codex\ReceiptAccounts`。其他系统在个人状态目录中用 0600 文件明文保存。环境变量优先于本机账号。`scripts/vault.py alpha logout` 清除技能会话，`forget` 同时移除本机密码，均不注销 Chrome。
 
 | 工作 | 请求 | 验证情况 |
 | --- | --- | --- |

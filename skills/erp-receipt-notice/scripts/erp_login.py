@@ -41,7 +41,7 @@ def from_clipboard():
     prefix = re.match(r'^fetch\("([^"]+)"\s*,\s*', source)
     if prefix is None or prefix[1] != LOGIN_CHECK:
         raise RuntimeError('剪贴板需要是当前 ERP 的 CheckPageIdentity 请求（Copy as fetch (Node.js)）')
-    subprocess.run(['powershell.exe', '-NoProfile', '-Command', 'Set-Clipboard -Value ""'],
+    subprocess.run(['powershell.exe', '-NoProfile', '-Command', 'Set-Clipboard -Value " "'],
                    capture_output=True, check=True, timeout=8)
     try:
         options, _ = json.JSONDecoder().raw_decode(source[prefix.end():])
@@ -100,7 +100,7 @@ def debug_port(profile):
     return opener, None
 
 
-def from_chrome():
+def from_chrome(url=ERP + "/", waiter=None, label="ERP"):
     from websockets.exceptions import WebSocketException
     from websockets.sync.client import connect
 
@@ -123,7 +123,7 @@ def from_chrome():
     with opener.open(base + '/json/list', timeout=5) as response:
         tabs = json.load(response)
     target = next((tab for tab in tabs if tab.get('type') == 'page' and
-                   (tab['url'] == 'about:blank' or tab['url'].startswith(ERP + '/'))), None)
+                   (tab['url'] == 'about:blank' or tab['url'].startswith(url))), None)
     if not target:
         req = urllib.request.Request(base + '/json/new?about:blank', method='PUT')
         with opener.open(req, timeout=5) as response:
@@ -131,14 +131,14 @@ def from_chrome():
     socket_url = target['webSocketDebuggerUrl']
     if urlsplit(socket_url).hostname != '127.0.0.1':
         raise RuntimeError('Chrome 调试连接需要本机地址')
-    print('请在打开的 ERP 页面完成登录。已登录时会自动继续。', flush=True)
+    print(f'请在打开的 {label} 页面完成登录。已登录时会自动继续。', flush=True, file=sys.stderr)
     try:
         with connect(socket_url, open_timeout=5, max_size=8 << 20, proxy=None) as socket:
             socket.send(json.dumps({'id': 1, 'method': 'Network.enable'}))
             while json.loads(socket.recv(timeout=5)).get('id') != 1:
                 pass
-            socket.send(json.dumps({'id': 2, 'method': 'Page.navigate', 'params': {'url': ERP + '/'}}))
-            return wait_for_session(socket)
+            socket.send(json.dumps({'id': 2, 'method': 'Page.navigate', 'params': {'url': url}}))
+            return (waiter or wait_for_session)(socket)
     except (OSError, WebSocketException, TimeoutError) as exc:
         raise RuntimeError(f'Chrome 连接中断（{type(exc).__name__}）') from None
 

@@ -14,7 +14,8 @@ from urllib.parse import unquote
 
 import requests
 
-from erp_login import ERP, from_chrome, from_clipboard
+from erp_login import ERP
+from auth import alpha_headers
 
 
 PAGE = 'XSShouKuanTZ'
@@ -89,6 +90,7 @@ def encoded(value):
 class Erp:
     def __init__(self, headers):
         self.http = requests.Session()
+        self.http.trust_env = False
         self.http.headers.update(headers)
         self.http.headers['Accept'] = 'application/json, text/javascript, */*; q=0.01'
 
@@ -505,7 +507,6 @@ def main():
     inbox = Inbox(args.root)
     with (inbox.pending / 'run.lock').open('a+b') as lock:
         lock_inbox(lock)
-        inbox.cleanup()
         images = receipt_images(inbox.inbox)
         if args.mode == 'scan' or not images:
             print(encoded([str(path.resolve()) for path in images]))
@@ -529,9 +530,11 @@ def main():
             candidates.append((path, manifest[key], folder_date))
         if not candidates:
             return 0
+        if committed:
+            inbox.cleanup()
         archived = {fingerprint(path) for path in receipt_images(inbox.done)}
         reserved = inbox.reserved_shipments()
-        api = Erp(from_clipboard() if args.clipboard else from_chrome())
+        api = Erp(alpha_headers(clipboard=args.clipboard))
         try:
             banks = api.banks()
             for path, item, folder_date in candidates:
